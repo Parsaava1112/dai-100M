@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.env
+/data/
+/checkpoint/
+/logs/
+*.pt
+*.safetensors
+*.bin
+/github_output/

@@ -1,0 +1,37 @@
+stages:
+  stage1:
+    name: language_foundation
+    objective: causal_lm
+    initialize_from: null
+    learning_rate: 0.0003
+    min_learning_rate: 3.0e-05
+    total_steps: 10000
+    min_prepared_text_bytes: 1073741824
+    required_languages:
+    - fa
+    - en
+    required_source_groups:
+    - description: Persian foundation corpus (Naab)
+      names:
+      - naab
+      min_accepted_bytes: 805306368
+    - description: English foundation corpus (FineWeb sample-10BT)
+      names:
+      - fineweb2_english
+      min_accepted_bytes: 234881024
+  stage2:
+    name: scientific_continued_pretraining
+    objective: causal_lm
+    initialize_from: stage1
+    learning_rate: 8.0e-05
+    min_learning_rate: 8.0e-06
+    total_steps: 100000
+    min_prepared_text_bytes: 734003200
+  stage3:
+    name: conversational_sft
+    objective: sft
+    initialize_from: stage2
+    learning_rate: 3.0e-05
+    min_learning_rate: 3.0e-06
+    total_steps: 20000
+    min_prepared_text_bytes: 524288000

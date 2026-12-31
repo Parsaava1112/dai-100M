@@ -1,0 +1,251 @@
+name: DAI 0.1B - Manual 6-Hour Training
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_fresh:
+        description: "Ignore saved datasets and training checkpoints; start from Stage 1 step 0"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dai-0.1b-training-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  train:
+    name: Prepare datasets and train DAI (up to 6 hours)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+      DAI_RESET_TRAINING: ${{ inputs.start_fresh }}
+      DAI_DATA_ROOT: ${{ github.workspace }}/data
+      DAI_CHECKPOINT_ROOT: ${{ github.workspace }}/checkpoint
+      DAI_DATA_MAX_GB: "8.0"
+      DAI_LOG_LEVEL: INFO
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      OPENBLAS_NUM_THREADS: "1"
+      TOKENIZERS_PARALLELISM: "true"
+      HF_HOME: ${{ runner.temp }}/dai-huggingface
+      HF_HUB_CACHE: ${{ runner.temp }}/dai-huggingface/hub
+      HF_DATASETS_CACHE: ${{ runner.temp }}/dai-huggingface/datasets
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      PYTHONUNBUFFERED: "1"
+      CUDA_VISIBLE_DEVICES: ""
+
+    steps:
+      - name: Start six-hour job clock
+        shell: bash
+        run: echo "DAI_JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Checkout project
+        uses: actions/checkout@v7
+
+      - name: Require the repository default branch
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != "refs/heads/${DEFAULT_BRANCH}" ]]; then
+            echo "Run DAI training from the repository default branch (${DEFAULT_BRANCH}) so checkpoints and Release assets stay in one sequence." >&2
+            exit 1
+          fi
+
+      - name: Clear old saved state (only when start_fresh is selected)
+        if: ${{ inputs.start_fresh == true }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="dai-0.1b-training-state"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            release_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" --jq '.id')"
+            gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100" \
+              --paginate --jq '.[].id' | while IFS= read -r asset_id; do
+                [[ -z "$asset_id" ]] && continue
+                gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
+              done
+            echo "Cleared previous training-state release assets."
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Show runner resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Runner: ${RUNNER_OS} / ${RUNNER_ARCH} / ${RUNNER_NAME}"
+          echo "CPU cores: $(nproc)"
+          free -h
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          python --version
+          gh --version
+
+      - name: Restore DAI dataset/tokenizer/checkpoint cache
+        id: dai_cache_restore
+        if: ${{ inputs.start_fresh != true }}
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            data/processed/
+            data/tokenizer/
+            data/tokenized/
+            data/dataset_revisions.json
+            checkpoint/
+          key: linux-dai-v4-${{ hashFiles('configs/datasets.yaml', 'configs/model.yaml', 'configs/stages.yaml', 'requirements.txt', 'main.py', 'train.py', 'dai/*.py', 'scripts/run_pipeline.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            linux-dai-v4-${{ hashFiles('configs/datasets.yaml', 'configs/model.yaml', 'configs/stages.yaml', 'requirements.txt', 'main.py', 'train.py', 'dai/*.py', 'scripts/run_pipeline.py') }}-
+
+      - name: Report restored cache
+        shell: bash
+        run: |
+          if [[ "${{ steps.dai_cache_restore.outputs.cache-hit }}" == "true" ]]; then
+            echo "Exact DAI cache key restored."
+          elif [[ -n "${{ steps.dai_cache_restore.outputs.cache-matched-key }}" ]]; then
+            echo "Restored compatible DAI cache prefix: ${{ steps.dai_cache_restore.outputs.cache-matched-key }}"
+          else
+            echo "No DAI cache found; training-state Release fallback or full data preparation will be used."
+          fi
+          du -sh data checkpoint 2>/dev/null || true
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Install CPU-only training dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir --upgrade pip setuptools wheel
+          python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.3,<3.0"
+          python -m pip install --no-cache-dir -r requirements.txt
+          python - <<'PY'
+          import torch
+          print("PyTorch:", torch.__version__)
+          print("CUDA available (must be unused):", torch.cuda.is_available())
+          print("PyTorch CPU threads:", torch.get_num_threads())
+          PY
+
+      - name: Download/verify datasets, tokenize and train/resume
+        id: dai_pipeline
+        shell: bash
+        run: python scripts/run_pipeline.py
+
+      - name: Save datasets/tokenizer/full optimizer checkpoint cache
+        id: dai_cache_save
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            data/processed/
+            data/tokenizer/
+            data/tokenized/
+            data/dataset_revisions.json
+            checkpoint/
+          key: linux-dai-v4-${{ hashFiles('configs/datasets.yaml', 'configs/model.yaml', 'configs/stages.yaml', 'requirements.txt', 'main.py', 'train.py', 'dai/*.py', 'scripts/run_pipeline.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Publish full resumable training state
+        if: always() && hashFiles('github_output/training_state/state.json') != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="dai-0.1b-training-state"
+          state_dir="github_output/training_state"
+          checkpoint_asset="$(python -c 'import json; print(json.load(open("github_output/training_state/state.json", encoding="utf-8"))["checkpoint_asset"])')"
+          latest_asset="$(python -c 'import json; print(json.load(open("github_output/training_state/state.json", encoding="utf-8"))["latest_asset"])')"
+          tokenizer_asset="$(python -c 'import json; print(json.load(open("github_output/training_state/state.json", encoding="utf-8"))["tokenizer_asset"])')"
+          tokenizer_meta_asset="$(python -c 'import json; print(json.load(open("github_output/training_state/state.json", encoding="utf-8"))["tokenizer_meta_asset"])')"
+          revisions_asset="$(python -c 'import json; print(json.load(open("github_output/training_state/state.json", encoding="utf-8")).get("dataset_revisions_asset") or "")')"
+          state_asset="$(python -c 'import json; print(json.load(open("github_output/training_state/state.json", encoding="utf-8"))["state_asset"])')"
+
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "DAI 0.1B - Rolling Training State" \
+              --notes "Latest full checkpoint including model, AdamW optimizer, scheduler, RNG state and tokenizer. This release is updated after each training session."
+          fi
+
+          # Publish all versioned data assets before replacing state.json.
+          gh release upload "$tag" \
+            "$state_dir/$checkpoint_asset" \
+            "$state_dir/$latest_asset" \
+            "$state_dir/$tokenizer_asset" \
+            "$state_dir/$tokenizer_meta_asset" \
+            --repo "$GITHUB_REPOSITORY"
+          if [[ -n "$revisions_asset" ]]; then
+            gh release upload "$tag" "$state_dir/$revisions_asset" --repo "$GITHUB_REPOSITORY"
+          fi
+          # State pointers are immutable and versioned. The newest valid one is
+          # selected by created_at during restore; no in-place pointer overwrite.
+          gh release upload "$tag" "$state_dir/$state_asset" \
+            --repo "$GITHUB_REPOSITORY"
+
+          release_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" --jq '.id')"
+          current_assets="$(python - <<'PY'
+          import json
+          s=json.load(open("github_output/training_state/state.json", encoding="utf-8"))
+          print("\n".join(x for x in (s.get("checkpoint_asset"), s.get("latest_asset"), s.get("tokenizer_asset"), s.get("tokenizer_meta_asset"), s.get("dataset_revisions_asset"), s.get("state_asset")) if x))
+          PY
+          )"
+          gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100" \
+            --paginate --jq '.[] | [.id, .name] | @tsv' \
+            | while IFS=$'\t' read -r asset_id asset_name; do
+                [[ -z "$asset_id" ]] && continue
+                case "$asset_name" in
+                  dai-checkpoint-*|dai-latest-*|dai-tokenizer-*|dai-tokenizer-meta-*|dai-dataset-revisions-*|dai-state-*|state.json) ;;
+                  *) continue ;;
+                esac
+                if grep -Fxq "$asset_name" <<< "$current_assets"; then
+                  continue
+                fi
+                echo "Removing superseded training-state asset: $asset_name"
+                gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
+              done
+          echo "Full optimizer checkpoint published: $tag / $checkpoint_asset"
+
+      - name: Publish final Stage 3 model
+        if: always() && hashFiles('github_output/final_model/model.safetensors') != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release_tag="dai-0.1b-final"
+          if ! gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$release_tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "DAI 0.1B - Final Model" \
+              --notes "Final Stage 3 FP16 safetensors weights, tokenizer and model configuration."
+          fi
+          gh release upload "$release_tag" github_output/final_model/* \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          echo "Final Stage 3 model published in release: $release_tag"
+
+      - name: Workflow summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## DAI 0.1B training run"
+            echo "- Job hard limit: 6 hours (360 minutes)"
+            echo "- Stage 1 target: 10,000 optimizer steps"
+            echo "- Resume priority: full Actions cache, then versioned full-optimizer GitHub Release state"
+            echo "- Full optimizer, scheduler and RNG states are preserved in Release fallback"
+            echo "- Final Stage 3 weights: GitHub Release dai-0.1b-final"
+            echo "- Next session: manually run this workflow again; leave start_fresh unchecked"
+          } >> "$GITHUB_STEP_SUMMARY"
+          du -sh data checkpoint github_output 2>/dev/null || true
+          df -h "$GITHUB_WORKSPACE" || true
