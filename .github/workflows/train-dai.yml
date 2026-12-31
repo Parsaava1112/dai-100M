@@ -33,9 +33,6 @@ jobs:
       MKL_NUM_THREADS: "4"
       OPENBLAS_NUM_THREADS: "1"
       TOKENIZERS_PARALLELISM: "true"
-      HF_HOME: ${{ runner.temp }}/dai-huggingface
-      HF_HUB_CACHE: ${{ runner.temp }}/dai-huggingface/hub
-      HF_DATASETS_CACHE: ${{ runner.temp }}/dai-huggingface/datasets
       HF_HUB_DISABLE_TELEMETRY: "1"
       PYTHONUNBUFFERED: "1"
       CUDA_VISIBLE_DEVICES: ""
@@ -99,6 +96,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: |
+            data/.hf/
             data/processed/
             data/tokenizer/
             data/tokenized/
@@ -146,6 +144,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: |
+            data/.hf/
             data/processed/
             data/tokenizer/
             data/tokenized/
